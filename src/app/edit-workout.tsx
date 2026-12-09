@@ -1,0 +1,49 @@
+import { useEffect, useState, useRef, useCallback } from 'react';
+import { View, Text, TextInput, Pressable, ScrollView, StyleSheet, Modal, BackHandler, Platform } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { useRouter, useLocalSearchParams, useFocusEffect } from 'expo-router';
+import { getWorkout, saveWorkout } from '../storage/workoutStorage';
+import { getAllExercises } from '../storage/exerciseStorage';
+import type { Exercise } from '../data/exercise';
+import type { Workout, WorkoutExercise, WorkoutSet } from '../types/workout';
+let sequence=0;
+const id=()=>`historical-${Date.now()}-${++sequence}-${Math.random().toString(36).slice(2,9)}`;
+const newSet=():WorkoutSet=>({id:id(),weight:'',reps:'',completed:true});
+function localDate(d:Date){const pad=(n:number)=>String(n).padStart(2,'0');return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;}
+function parseDate(value:string){const m=/^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})$/.exec(value.trim());if(!m)return null;const d=new Date(Number(m[1]),Number(m[2])-1,Number(m[3]),Number(m[4]),Number(m[5]));return localDate(d)===value.trim()?d:null;}
+export default function EditWorkout(){
+ const router=useRouter(); const {workoutId}=useLocalSearchParams<{workoutId?:string}>();
+ const [record,setRecord]=useState<Workout>(); const [name,setName]=useState('Workout'); const [date,setDate]=useState(localDate(new Date(Date.now()-30*60000))); const [duration,setDuration]=useState('30'); const [items,setItems]=useState<WorkoutExercise[]>([]); const [library,setLibrary]=useState<Exercise[]>([]); const [search,setSearch]=useState(''); const [picker,setPicker]=useState(false); const [loading,setLoading]=useState(true); const [error,setError]=useState(''); const [busy,setBusy]=useState(false); const [discard,setDiscard]=useState(false); const [dirty,setDirty]=useState(false); const lock=useRef(false); const pending=useRef<(()=>void)|null>(null); const [newId]=useState(id);
+ useEffect(()=>{let active=true; async function load(){try{const w=workoutId?await getWorkout(workoutId):undefined;if(workoutId&&!w)throw Error('Workout not found');const lib=await getAllExercises();if(!active)return;setLibrary(lib);if(w){setRecord(w);setName(w.name);setDate(localDate(new Date(w.startedAt)));setDuration(String(Math.max(0,(Date.parse(w.finishedAt??w.startedAt)-Date.parse(w.startedAt))/60000)));setItems(w.exercises.map(e=>({...e,sets:e.sets.filter(x=>x.completed).map(x=>({...x}))})));}}catch(e){if(active)setError(String(e));}finally{if(active)setLoading(false);}}void load();return()=>{active=false;};},[workoutId]);
+ const [leaving,setLeaving]=useState(false);
+ useFocusEffect(useCallback(()=>{
+   if(Platform.OS!=='android')return;
+   const subscription=BackHandler.addEventListener('hardwareBackPress',()=>{
+     if(leaving)return false;
+     if(lock.current)return true;
+     if(!dirty)return false;
+     pending.current=()=>{if(router.canGoBack())router.back();else router.replace('/history');};
+     setDiscard(true);
+     return true;
+   });
+   return ()=>subscription.remove();
+ },[dirty,leaving,router]));
+ useEffect(()=>{if(leaving){const action=pending.current;pending.current=null;action?.();}},[leaving]);
+ function exit(){if(router.canGoBack())router.back();else router.replace('/history');}
+ function leave(action:()=>void){pending.current=action;setLeaving(true);}
+ function cancel(){if(lock.current)return;if(dirty){pending.current=exit;setDiscard(true);}else exit();}
+ function change(next:WorkoutExercise[]){setItems(next);setDirty(true);}
+ function update(eid:string,sid:string,field:'weight'|'reps',value:string){change(items.map(e=>e.id===eid?{...e,sets:e.sets.map(x=>x.id===sid?{...x,[field]:value}:x)}:e));}
+ function move(i:number,delta:number){const next=[...items];const j=i+delta;if(j<0||j>=next.length)return;[next[i],next[j]]=[next[j],next[i]];change(next);}
+ async function save(){if(lock.current)return;setError('');const start=parseDate(date);const mins=Number(duration);if(!name.trim()||!start||!duration.trim()||!Number.isFinite(mins)||mins<0||mins>10080){setError('Enter a name, valid date/time and duration (0–10080 minutes).');return;}const startMs=record&&date.trim()===localDate(new Date(record.startedAt))?Date.parse(record.startedAt):start.getTime();const end=startMs+Math.round(mins*60000);if(end>Date.now()+60000){setError('Workout must not finish in the future.');return;}if(!items.length||items.some(e=>!e.sets.length||e.sets.some(x=>!x.weight.trim()||!Number.isFinite(Number(x.weight))||Number(x.weight)<0||!/^\d+$/.test(x.reps.trim())||!Number.isSafeInteger(Number(x.reps))||Number(x.reps)<=0))){setError('Each exercise needs at least one valid set: weight ≥ 0 and whole positive reps.');return;}lock.current=true;setBusy(true);try{await saveWorkout({id:record?.id??newId,name:name.trim(),startedAt:new Date(startMs).toISOString(),finishedAt:new Date(end).toISOString(),exercises:items.map(e=>({id:e.id,exercise:e.exercise,sets:e.sets.map(x=>({...x,weight:x.weight.trim(),reps:x.reps.trim(),completed:true}))}))});leave(exit);}catch{setError('Unable to save workout. Try again.');}finally{lock.current=false;setBusy(false);}}
+ const ready=!loading&&(!workoutId||!!record)&&(!error||!!record||library.length>0);
+ return <SafeAreaView style={s.page}><ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{padding:20,gap:12}}>
+ <Pressable disabled={busy} onPress={cancel}><Text style={s.link}>‹ Cancel</Text></Pressable><Text style={s.title}>{workoutId?'Edit workout':'Log past workout'}</Text>
+ {loading&&<Text style={s.muted}>Loading...</Text>}{!!error&&<Text style={s.red}>{error}</Text>}
+ {ready&&<><Text style={s.muted}>Workout name</Text><TextInput editable={!busy} style={s.input} value={name} maxLength={60} onChangeText={v=>{setName(v);setDirty(true);}}/><Text style={s.muted}>Start (YYYY-MM-DD HH:mm, local time)</Text><TextInput editable={!busy} style={s.input} value={date} onChangeText={v=>{setDate(v);setDirty(true);}}/><Text style={s.muted}>Duration (minutes)</Text><TextInput editable={!busy} style={s.input} keyboardType="decimal-pad" value={duration} onChangeText={v=>{setDuration(v);setDirty(true);}}/>
+ {items.map((e,i)=><View key={e.id} style={s.card}><Text style={s.link}>{e.exercise.name}</Text><View style={s.row}><Pressable disabled={busy||i===0} onPress={()=>move(i,-1)}><Text style={s.link}>↑ Up</Text></Pressable><Pressable disabled={busy||i===items.length-1} onPress={()=>move(i,1)}><Text style={s.link}>↓ Down</Text></Pressable><Pressable disabled={busy} onPress={()=>change(items.filter(x=>x.id!==e.id))}><Text style={s.red}>Remove</Text></Pressable></View><Text style={s.muted}>Set · Weight (kg) · Reps</Text>{e.sets.map((x,j)=><View key={x.id} style={s.row}><Text style={s.muted}>{j+1}</Text><TextInput editable={!busy} style={[s.input,{flex:1}]} keyboardType="decimal-pad" value={x.weight} placeholder="kg" placeholderTextColor="#888" onChangeText={v=>update(e.id,x.id,'weight',v)}/><TextInput editable={!busy} style={[s.input,{flex:1}]} keyboardType="number-pad" value={x.reps} placeholder="reps" placeholderTextColor="#888" onChangeText={v=>update(e.id,x.id,'reps',v)}/><Pressable disabled={busy} onPress={()=>change(items.map(y=>y.id===e.id?{...y,sets:y.sets.filter(z=>z.id!==x.id)}:y))}><Text style={s.red}>×</Text></Pressable></View>)}<Pressable disabled={busy} onPress={()=>change(items.map(y=>y.id===e.id?{...y,sets:[...y.sets,newSet()]}:y))}><Text style={s.link}>+ Add set</Text></Pressable></View>)}
+ <Pressable disabled={busy} style={s.card} onPress={()=>{setSearch('');setPicker(true);}}><Text style={s.link}>+ Add exercise</Text></Pressable><Pressable disabled={busy} style={s.button} onPress={save}><Text style={s.dark}>{busy?'Saving...':'Save workout'}</Text></Pressable>{!!error&&<Text style={s.red}>{error}</Text>}</>}
+ </ScrollView><Modal visible={picker} onRequestClose={()=>setPicker(false)}><SafeAreaView style={s.page}><ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{padding:20,gap:12}}><Pressable onPress={()=>setPicker(false)}><Text style={s.link}>‹ Done</Text></Pressable><TextInput style={s.input} placeholder="Search exercises" placeholderTextColor="#888" value={search} onChangeText={setSearch}/>{library.filter(e=>e.name.toLowerCase().includes(search.toLowerCase())).map(e=>{const selected=items.some(x=>x.exercise.id===e.id);return <Pressable key={e.id} disabled={selected} style={s.card} onPress={()=>{change([...items,{id:id(),exercise:e,sets:[newSet()]}]);setPicker(false);}}><Text style={s.white}>{e.name}{selected?' ✓':''}</Text></Pressable>;})}</ScrollView></SafeAreaView></Modal>
+ <Modal transparent visible={discard} onRequestClose={()=>{pending.current=null;setDiscard(false);}}><View style={s.overlay}><View style={s.card}><Text style={s.white}>Discard unsaved changes?</Text><Pressable onPress={()=>{setDiscard(false);setLeaving(true);}}><Text style={s.red}>Discard changes</Text></Pressable><Pressable onPress={()=>{pending.current=null;setDiscard(false);}}><Text style={s.link}>Keep editing</Text></Pressable></View></View></Modal></SafeAreaView>;
+}
+const s=StyleSheet.create({page:{flex:1,backgroundColor:'#121212'},title:{color:'white',fontSize:28,fontWeight:'bold'},muted:{color:'#aaa'},white:{color:'white'},link:{color:'#B8F36B',fontWeight:'600',fontSize:16,paddingVertical:6},red:{color:'#FF7777',padding:6},input:{backgroundColor:'#333333',color:'white',padding:12,borderRadius:8,minWidth:0},card:{backgroundColor:'#222222',padding:14,borderRadius:12,gap:10},row:{flexDirection:'row',alignItems:'center',gap:8},button:{backgroundColor:'#B8F36B',padding:16,borderRadius:10,alignItems:'center'},dark:{color:'#121212',fontWeight:'bold'},overlay:{flex:1,justifyContent:'center',padding:24,backgroundColor:'rgba(0,0,0,0.75)'}});
